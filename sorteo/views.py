@@ -1,0 +1,263 @@
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
+from rest_framework import status
+from rest_framework.authtoken.models import Token
+from rest_framework.generics import get_object_or_404
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+
+from .models import Asignacion, Participante
+from .permissions import EsAdmin
+from .serializers import ParticipanteAdminSerializer, ParticipanteSerializer
+from .services import generar_asignaciones, limpiar_nombre, validar_foto
+
+User = get_user_model()
+
+MINIMO_PARTICIPANTES = 3
+MINIMO_PASSWORD = 4
+LARGO_MAXIMO_NOMBRE = 40
+
+
+def error(detalle, codigo=status.HTTP_400_BAD_REQUEST):
+    """Los errores siempre salen como {"detail": "mensaje"} (lo que espera el front)."""
+    return Response({"detail": detalle}, status=codigo)
+
+
+def hay_sorteo():
+    return Asignacion.objects.exists()
+
+
+def es_admin(user):
+    return user.is_staff or user.is_superuser
+
+
+def datos_usuario(user):
+    participante = Participante.objects.filter(user=user).first()
+    return {
+        "id": user.id,
+        "nombre": participante.nombre if participante else user.username,
+        "es_admin": es_admin(user),
+        "participante": ParticipanteSerializer(participante).data if participante else None,
+    }
+
+
+def respuesta_sesion(user, codigo=status.HTTP_200_OK):
+    token, _ = Token.objects.get_or_create(user=user)
+    return Response({"token": token.key, "usuario": datos_usuario(user)}, status=codigo)
+
+
+def validar_nombre(valor):
+    """Devuelve (nombre_limpio, mensaje_de_error)."""
+    nombre = limpiar_nombre(valor)
+    if not nombre:
+        return nombre, "Escribe un nombre."
+    if len(nombre) > LARGO_MAXIMO_NOMBRE:
+        return nombre, f"El nombre no puede pasar de {LARGO_MAXIMO_NOMBRE} caracteres."
+    return nombre, None
+
+
+# ───────────────────────── Autenticación ─────────────────────────
+
+
+class AuthBaseView(APIView):
+    authentication_classes = []  # un token viejo no debe estorbar al entrar
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+
+class RegistroView(AuthBaseView):
+    """
+    Crea la cuenta de alguien que YA está en la lista del administrador.
+    Solo se piden nombre y contraseña.
+    """
+
+    def post(self, request):
+        nombre, problema = validar_nombre(request.data.get("nombre"))
+        if problema:
+            return error(problema)
+        password = str(request.data.get("password") or "")
+        if len(password) < MINIMO_PASSWORD:
+            return error(f"La contraseña debe tener al menos {MINIMO_PASSWORD} caracteres.")
+
+        with transaction.atomic():
+            participante = Participante.objects.select_for_update().filter(nombre__iexact=nombre).first()
+            if participante is None:
+                return error("Ese nombre no está en la lista. Pídele al administrador que te agregue.")
+            if participante.user_id is not None:
+                return error("Ese nombre ya tiene una cuenta. Inicia sesión.")
+            if User.objects.filter(username__iexact=participante.nombre).exists():
+                return error("Ese nombre ya está en uso por otra cuenta.")
+            user = User.objects.create_user(username=participante.nombre, password=password)
+            participante.user = user
+            participante.save(update_fields=["user"])
+
+        return respuesta_sesion(user, status.HTTP_201_CREATED)
+
+
+class LoginView(AuthBaseView):
+    def post(self, request):
+        nombre = limpiar_nombre(request.data.get("nombre"))
+        password = str(request.data.get("password") or "")
+        user = (
+            User.objects.filter(username=nombre).first()
+            or User.objects.filter(username__iexact=nombre).first()
+        )
+        if user is None or not user.is_active or not user.check_password(password):
+            return error("Nombre o contraseña incorrectos.")
+        return respuesta_sesion(user)
+
+
+class LogoutView(APIView):
+    def post(self, request):
+        Token.objects.filter(user=request.user).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class YoView(APIView):
+    def get(self, request):
+        return Response(datos_usuario(request.user))
+
+
+# ───────────────────── Participantes (solo admin) ─────────────────────
+
+
+class ParticipanteListView(APIView):
+    permission_classes = [EsAdmin]
+
+    def get(self, request):
+        participantes = Participante.objects.all()
+        return Response(ParticipanteAdminSerializer(participantes, many=True).data)
+
+    def post(self, request):
+        if hay_sorteo():
+            return error("El sorteo ya se realizó. Reinícialo para agregar gente.", status.HTTP_409_CONFLICT)
+
+        nombre, problema = validar_nombre(request.data.get("nombre"))
+        if problema:
+            return error(problema)
+        try:
+            foto = validar_foto(request.data.get("foto"))
+        except ValueError as e:
+            return error(str(e))
+        if Participante.objects.filter(nombre__iexact=nombre).exists():
+            return error(f'"{nombre}" ya está en la lista.')
+
+        # El administrador puede anotarse a sí mismo: "soy_yo" o escribiendo su mismo usuario.
+        vincular = request.data.get("soy_yo") is True or nombre.lower() == request.user.username.lower()
+        if vincular:
+            if Participante.objects.filter(user=request.user).exists():
+                return error("Tu cuenta ya está en la lista de participantes.")
+        elif User.objects.filter(username__iexact=nombre).exists():
+            return error(f'Ya existe una cuenta llamada "{nombre}". Usa otro nombre.')
+
+        try:
+            participante = Participante.objects.create(
+                nombre=nombre, foto=foto, user=request.user if vincular else None
+            )
+        except IntegrityError:
+            return error(f'"{nombre}" ya está en la lista.')
+        return Response(ParticipanteAdminSerializer(participante).data, status=status.HTTP_201_CREATED)
+
+
+class ParticipanteDetailView(APIView):
+    permission_classes = [EsAdmin]
+
+    def patch(self, request, pk):
+        """Cambia el nombre y/o la foto (la foto se puede cambiar incluso después del sorteo)."""
+        participante = get_object_or_404(Participante, pk=pk)
+        usuario = participante.user
+        cuenta_admin = usuario is not None and es_admin(usuario)
+
+        with transaction.atomic():
+            if "nombre" in request.data:
+                nombre, problema = validar_nombre(request.data.get("nombre"))
+                if problema:
+                    return error(problema)
+                if Participante.objects.filter(nombre__iexact=nombre).exclude(pk=pk).exists():
+                    return error(f'"{nombre}" ya está en la lista.')
+                if not cuenta_admin:
+                    otras = User.objects.filter(username__iexact=nombre)
+                    if usuario is not None:
+                        otras = otras.exclude(pk=usuario.pk)
+                    if otras.exists():
+                        return error(f'Ya existe una cuenta llamada "{nombre}". Usa otro nombre.')
+                    if usuario is not None:
+                        usuario.username = nombre
+                        usuario.save(update_fields=["username"])
+                participante.nombre = nombre
+
+            if "foto" in request.data:
+                try:
+                    participante.foto = validar_foto(request.data.get("foto"))
+                except ValueError as e:
+                    return error(str(e))
+
+            participante.save()
+        return Response(ParticipanteAdminSerializer(participante).data)
+
+    def delete(self, request, pk):
+        participante = get_object_or_404(Participante, pk=pk)
+        if hay_sorteo():
+            return error("El sorteo ya se realizó. Reinícialo para quitar gente.", status.HTTP_409_CONFLICT)
+        usuario = participante.user
+        with transaction.atomic():
+            participante.delete()
+            if usuario is not None and not es_admin(usuario):
+                usuario.delete()  # su cuenta deja de tener sentido
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ───────────────────────── Sorteo ─────────────────────────
+
+
+class EstadoSorteoView(APIView):
+    def get(self, request):
+        return Response({"sorteado": hay_sorteo()})
+
+
+class SorteoView(APIView):
+    """Realiza el sorteo automático (solo admin)."""
+
+    permission_classes = [EsAdmin]
+
+    def post(self, request):
+        if hay_sorteo():
+            return error("El sorteo ya se realizó.", status.HTTP_409_CONFLICT)
+
+        ids = list(Participante.objects.order_by("id").values_list("id", flat=True))
+        if len(ids) < MINIMO_PARTICIPANTES:
+            return error(f"Se necesitan al menos {MINIMO_PARTICIPANTES} participantes.")
+
+        asignaciones = generar_asignaciones(ids)
+        with transaction.atomic():
+            Asignacion.objects.bulk_create(
+                [Asignacion(quien_regala_id=a, recibe_id=b) for a, b in asignaciones.items()]
+            )
+        return Response({"sorteado": True}, status=status.HTTP_201_CREATED)
+
+
+class ReiniciarSorteoView(APIView):
+    permission_classes = [EsAdmin]
+
+    def post(self, request):
+        Asignacion.objects.all().delete()
+        return Response({"sorteado": False})
+
+
+class MiAmigoView(APIView):
+    """Cada persona solo puede ver SU propio amigo secreto."""
+
+    def get(self, request):
+        sorteado = hay_sorteo()
+        participante = Participante.objects.filter(user=request.user).first()
+        if participante is None:
+            return Response({"participa": False, "sorteado": sorteado, "amigo": None})
+
+        asignacion = (
+            Asignacion.objects.select_related("recibe").filter(quien_regala=participante).first()
+        )
+        amigo = ParticipanteSerializer(asignacion.recibe).data if asignacion else None
+        return Response({"participa": True, "sorteado": sorteado, "amigo": amigo})
