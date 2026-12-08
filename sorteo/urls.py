@@ -11,6 +11,7 @@ urlpatterns = [
     # Administrador
     path("participantes/", views.ParticipanteListView.as_view()),
     path("participantes/<int:pk>/", views.ParticipanteDetailView.as_view()),
+    path("participantes/<int:pk>/regenerar-codigo/", views.RegenerarCodigoView.as_view()),
     path("sorteo/", views.SorteoView.as_view()),
     path("sorteo/reiniciar/", views.ReiniciarSorteoView.as_view()),
     # Cualquier persona con sesión

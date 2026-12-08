@@ -1,3 +1,5 @@
+import secrets
+
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from rest_framework import status
@@ -11,13 +13,26 @@ from rest_framework.views import APIView
 from .models import Asignacion, Participante
 from .permissions import EsAdmin
 from .serializers import ParticipanteAdminSerializer, ParticipanteSerializer
-from .services import generar_asignaciones, limpiar_nombre, validar_foto
+from .services import (
+    generar_asignaciones,
+    generar_codigo_invitacion,
+    limpiar_nombre,
+    normalizar_codigo,
+    validar_foto,
+)
 
 User = get_user_model()
 
 MINIMO_PARTICIPANTES = 3
-MINIMO_PASSWORD = 4
+MINIMO_PASSWORD = 6
 LARGO_MAXIMO_NOMBRE = 40
+
+
+def sin_cache(response):
+    """Evita que navegadores o proxies guarden resultados secretos en caché."""
+    response["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    response["Pragma"] = "no-cache"
+    return response
 
 
 def error(detalle, codigo=status.HTTP_400_BAD_REQUEST):
@@ -71,30 +86,40 @@ class AuthBaseView(APIView):
 class RegistroView(AuthBaseView):
     """
     Crea la cuenta de alguien que YA está en la lista del administrador.
-    Solo se piden nombre y contraseña.
+    Requiere nombre, el código secreto de invitación entregado por el admin y contraseña.
     """
 
     def post(self, request):
         nombre, problema = validar_nombre(request.data.get("nombre"))
         if problema:
             return error(problema)
+        codigo = normalizar_codigo(request.data.get("codigo") or request.data.get("codigo_invitacion"))
+        if not codigo:
+            return error("Escribe el código de invitación que te dio el administrador.")
         password = str(request.data.get("password") or "")
         if len(password) < MINIMO_PASSWORD:
             return error(f"La contraseña debe tener al menos {MINIMO_PASSWORD} caracteres.")
 
+        error_generico = "No pudimos verificar tus datos. Revisa tu nombre y código de invitación."
+
         with transaction.atomic():
             participante = Participante.objects.select_for_update().filter(nombre__iexact=nombre).first()
-            if participante is None:
-                return error("Ese nombre no está en la lista. Pídele al administrador que te agregue.")
-            if participante.user_id is not None:
-                return error("Ese nombre ya tiene una cuenta. Inicia sesión.")
+            codigo_real = normalizar_codigo(participante.codigo_invitacion) if participante else ""
+            if (
+                participante is None
+                or participante.user_id is not None
+                or not secrets.compare_digest(codigo_real, codigo)
+            ):
+                return error(error_generico)
             if User.objects.filter(username__iexact=participante.nombre).exists():
-                return error("Ese nombre ya está en uso por otra cuenta.")
+                return error(error_generico)
             user = User.objects.create_user(username=participante.nombre, password=password)
             participante.user = user
-            participante.save(update_fields=["user"])
+            # Rota el código para que el anterior quede invalidado incluso en la base de datos.
+            participante.codigo_invitacion = generar_codigo_invitacion()
+            participante.save(update_fields=["user", "codigo_invitacion"])
 
-        return respuesta_sesion(user, status.HTTP_201_CREATED)
+        return sin_cache(respuesta_sesion(user, status.HTTP_201_CREATED))
 
 
 class LoginView(AuthBaseView):
@@ -116,6 +141,20 @@ class LogoutView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+class RegenerarCodigoView(APIView):
+    """Genera un nuevo código de invitación si se filtró antes del registro (solo admin)."""
+
+    permission_classes = [EsAdmin]
+
+    def post(self, request, pk):
+        participante = get_object_or_404(Participante, pk=pk)
+        if participante.user_id is not None:
+            return error("Esta persona ya creó su cuenta.", status.HTTP_409_CONFLICT)
+        participante.codigo_invitacion = generar_codigo_invitacion()
+        participante.save(update_fields=["codigo_invitacion"])
+        return sin_cache(Response(ParticipanteAdminSerializer(participante).data))
+
+
 class YoView(APIView):
     def get(self, request):
         return Response(datos_usuario(request.user))
@@ -129,7 +168,7 @@ class ParticipanteListView(APIView):
 
     def get(self, request):
         participantes = Participante.objects.all()
-        return Response(ParticipanteAdminSerializer(participantes, many=True).data)
+        return sin_cache(Response(ParticipanteAdminSerializer(participantes, many=True).data))
 
     def post(self, request):
         if hay_sorteo():
@@ -159,7 +198,7 @@ class ParticipanteListView(APIView):
             )
         except IntegrityError:
             return error(f'"{nombre}" ya está en la lista.')
-        return Response(ParticipanteAdminSerializer(participante).data, status=status.HTTP_201_CREATED)
+        return sin_cache(Response(ParticipanteAdminSerializer(participante).data, status=status.HTTP_201_CREATED))
 
 
 class ParticipanteDetailView(APIView):
@@ -210,6 +249,20 @@ class ParticipanteDetailView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+class RegenerarCodigoView(APIView):
+    """Genera un nuevo código de invitación si se filtró antes del registro (solo admin)."""
+
+    permission_classes = [EsAdmin]
+
+    def post(self, request, pk):
+        participante = get_object_or_404(Participante, pk=pk)
+        if participante.user_id is not None:
+            return error("Esta persona ya creó su cuenta.", status.HTTP_409_CONFLICT)
+        participante.codigo_invitacion = generar_codigo_invitacion()
+        participante.save(update_fields=["codigo_invitacion"])
+        return sin_cache(Response(ParticipanteAdminSerializer(participante).data))
+
+
 # ───────────────────────── Sorteo ─────────────────────────
 
 
@@ -254,10 +307,10 @@ class MiAmigoView(APIView):
         sorteado = hay_sorteo()
         participante = Participante.objects.filter(user=request.user).first()
         if participante is None:
-            return Response({"participa": False, "sorteado": sorteado, "amigo": None})
+            return sin_cache(Response({"participa": False, "sorteado": sorteado, "amigo": None}))
 
         asignacion = (
             Asignacion.objects.select_related("recibe").filter(quien_regala=participante).first()
         )
         amigo = ParticipanteSerializer(asignacion.recibe).data if asignacion else None
-        return Response({"participa": True, "sorteado": sorteado, "amigo": amigo})
+        return sin_cache(Response({"participa": True, "sorteado": sorteado, "amigo": amigo}))
