@@ -2,8 +2,6 @@ from django.conf import settings
 from django.db import models
 from django.db.models.functions import Lower
 
-from .services import generar_codigo_invitacion
-
 
 class Participante(models.Model):
     nombre = models.CharField(max_length=40)
@@ -16,12 +14,6 @@ class Participante(models.Model):
         blank=True,
         on_delete=models.SET_NULL,
         related_name="participante",
-    )
-    # Código secreto único que el admin entrega en privado para poder crear la cuenta
-    codigo_invitacion = models.CharField(
-        max_length=16,
-        unique=True,
-        default=generar_codigo_invitacion,
     )
     creado = models.DateTimeField(auto_now_add=True)
 

@@ -39,14 +39,11 @@ class BaseApiTest(TestCase):
             r = self.admin.post("/api/participantes/", {"nombre": n, "foto": FOTO}, format="json")
             self.assertEqual(r.status_code, 201, r.content)
 
-    def registrar(self, nombre, password="clave_segura", codigo=None):
-        if codigo is None:
-            p = Participante.objects.get(nombre__iexact=nombre)
-            codigo = p.codigo_invitacion
+    def registrar(self, nombre, password="clave_segura"):
         c = APIClient()
         r = c.post(
             "/api/auth/registro/",
-            {"nombre": nombre, "codigo": codigo, "password": password},
+            {"nombre": nombre, "password": password},
             format="json",
         )
         self.assertEqual(r.status_code, 201, r.content)
@@ -55,60 +52,38 @@ class BaseApiTest(TestCase):
 
 
 class AuthTests(BaseApiTest):
-    def test_registro_solo_si_esta_en_la_lista_y_con_codigo_valido(self):
-        self.agregar("Ana")
-        r_inexistente = self.anon.post(
-            "/api/auth/registro/",
-            {"nombre": "Nadie", "codigo": "AAAA-BBBB", "password": "clave_segura"},
-            format="json",
-        )
-        r_codigo_malo = self.anon.post(
-            "/api/auth/registro/",
-            {"nombre": "Ana", "codigo": "AAAA-BBBB", "password": "clave_segura"},
-            format="json",
-        )
-        self.assertEqual(r_inexistente.status_code, 400)
-        self.assertEqual(r_codigo_malo.status_code, 400)
-        # Mismo error genérico para impedir adivinar quién está en la lista
-        self.assertEqual(r_inexistente.json()["detail"], r_codigo_malo.json()["detail"])
-
-    def test_registro_sin_codigo_falla(self):
-        self.agregar("Ana")
+    def test_registro_solo_si_esta_en_la_lista(self):
         r = self.anon.post(
             "/api/auth/registro/",
-            {"nombre": "Ana", "password": "clave_segura"},
+            {"nombre": "Nadie", "password": "clave_segura"},
             format="json",
         )
         self.assertEqual(r.status_code, 400)
+        self.assertIn("lista", r.json()["detail"])
 
     def test_registro_login_y_yo(self):
         self.agregar("Ana")
-        codigo = Participante.objects.get(nombre="Ana").codigo_invitacion
-        # Acepta el código en minúsculas y sin guion
-        c = self.registrar("ana", codigo=codigo.replace("-", "").lower())
+        c = self.registrar("ana")
         yo = c.get("/api/auth/yo/").json()
         self.assertEqual(yo["nombre"], "Ana")
         self.assertFalse(yo["es_admin"])
         self.assertEqual(yo["participante"]["nombre"], "Ana")
-        self.assertNotIn("codigo_invitacion", yo["participante"])
         self.entrar("ANA", "clave_segura")
         r = self.anon.post("/api/auth/login/", {"nombre": "Ana", "password": "mala"}, format="json")
         self.assertEqual(r.status_code, 400)
 
     def test_registro_duplicado_y_clave_corta(self):
         self.agregar("Ana", "Luis")
-        codigo_ana = Participante.objects.get(nombre="Ana").codigo_invitacion
-        codigo_luis = Participante.objects.get(nombre="Luis").codigo_invitacion
         self.registrar("Ana")
         r = self.anon.post(
             "/api/auth/registro/",
-            {"nombre": "Ana", "codigo": codigo_ana, "password": "otra_clave"},
+            {"nombre": "Ana", "password": "otra_clave"},
             format="json",
         )
         self.assertEqual(r.status_code, 400)
         r = self.anon.post(
             "/api/auth/registro/",
-            {"nombre": "Luis", "codigo": codigo_luis, "password": "12345"},
+            {"nombre": "Luis", "password": "12345"},
             format="json",
         )
         self.assertEqual(r.status_code, 400)
@@ -128,14 +103,14 @@ class AuthTests(BaseApiTest):
         cache.clear()  # descarta el login del admin hecho en setUp
         for _ in range(10):
             r = self.anon.post(
-                "/api/auth/registro/",
-                {"nombre": "Ana", "codigo": "XXXX-YYYY", "password": "clave_segura"},
+                "/api/auth/login/",
+                {"nombre": "Ana", "password": "mala"},
                 format="json",
             )
             self.assertEqual(r.status_code, 400)
         r_bloqueado = self.anon.post(
-            "/api/auth/registro/",
-            {"nombre": "Ana", "codigo": "XXXX-YYYY", "password": "clave_segura"},
+            "/api/auth/login/",
+            {"nombre": "Ana", "password": "mala"},
             format="json",
         )
         self.assertEqual(r_bloqueado.status_code, 429)
@@ -267,28 +242,6 @@ class SorteoTests(BaseApiTest):
         self.assertEqual(self.admin.delete(f"/api/participantes/{p.id}/").status_code, 409)
         r = self.admin.patch(f"/api/participantes/{p.id}/", {"foto": FOTO}, format="json")
         self.assertEqual(r.status_code, 200)
-
-    def test_regenerar_codigo_invalida_el_anterior(self):
-        self.agregar("Ana")
-        p = Participante.objects.get(nombre="Ana")
-        codigo_viejo = p.codigo_invitacion
-        r = self.admin.post(f"/api/participantes/{p.id}/regenerar-codigo/")
-        self.assertEqual(r.status_code, 200)
-        codigo_nuevo = r.json()["codigo_invitacion"]
-        self.assertNotEqual(codigo_viejo, codigo_nuevo)
-        # El código viejo ya no sirve
-        r_fail = self.anon.post(
-            "/api/auth/registro/",
-            {"nombre": "Ana", "codigo": codigo_viejo, "password": "clave_segura"},
-            format="json",
-        )
-        self.assertEqual(r_fail.status_code, 400)
-        # El nuevo sí funciona y luego deja de mostrarse en la lista del admin
-        c = self.registrar("Ana", codigo=codigo_nuevo)
-        self.assertEqual(c.post(f"/api/participantes/{p.id}/regenerar-codigo/").status_code, 403)
-        self.assertEqual(self.admin.post(f"/api/participantes/{p.id}/regenerar-codigo/").status_code, 409)
-        lista = self.admin.get("/api/participantes/").json()
-        self.assertIsNone(lista[0]["codigo_invitacion"])
 
     def test_asignacion_oculta_en_django_admin_y_sin_cache(self):
         self.assertNotIn(Asignacion, django_admin.site._registry)

@@ -7,7 +7,7 @@ from .models import Participante
 class ParticipanteAdmin(admin.ModelAdmin):
     list_display = ("id", "nombre", "user", "creado")
     search_fields = ("nombre",)
-    exclude = ("foto", "codigo_invitacion")  # datos sensibles/pesados; se gestionan en el front
+    exclude = ("foto",)  # es un texto enorme; se gestiona desde el panel del front
 
 
 # Asignacion NO se registra en Django Admin a propósito para que nadie pueda
